@@ -11,6 +11,17 @@ import {
 import { FormKitFile } from './index'
 
 /**
+ * A function that dynamically produces the options for a select, radio group,
+ * or checkbox group. It may return the options directly or as a promise, and
+ * receives the owning {@link @formkit/core#FormKitNode | FormKitNode}.
+ *
+ * @public
+ */
+export type FormKitOptionsLoader = (
+  node?: FormKitNode
+) => FormKitOptionsPropWithGroups | Promise<FormKitOptionsPropWithGroups>
+
+/**
  * These are props that are used as conditionals in one or more inputs, and as
  * such they need to be defined on all input types. These should all be defined
  * explicitly as "undefined" here, and then defined as their specific type
@@ -609,6 +620,7 @@ export interface FormKitOptionsPropExtensions {
   arrayOfNumbers: number[]
   optionsList: FormKitOptionsList
   valueLabelPojo: Record<string | number, string>
+  optionsLoader: FormKitOptionsLoader
 }
 
 /**

@@ -119,7 +119,7 @@ describe('describeForm', () => {
     expect(after.children![1].errors).toEqual([])
   })
 
-  it('flags option loaders instead of calling them', async () => {
+  it('flags option loaders and describes the options once loaded', async () => {
     let calls = 0
     mount(FormKit, {
       props: {
@@ -127,7 +127,10 @@ describe('describeForm', () => {
         id: 'loaded',
         options: async () => {
           calls++
-          return []
+          return [
+            { label: 'Loaded one', value: 'one' },
+            { label: 'Loaded two', value: 'two' },
+          ]
         },
       },
       ...global,
@@ -136,7 +139,12 @@ describe('describeForm', () => {
     const before = calls
     const d = describeForm(getNode('loaded')!)
     expect(d.optionsLoader).toBe(true)
-    expect(d).not.toHaveProperty('options')
+    expect(d.options).toEqual([
+      { label: 'Loaded one', value: 'one' },
+      { label: 'Loaded two', value: 'two' },
+    ])
+    // Describing the form does not trigger another loader invocation; the
+    // result is cached against the loader function.
     expect(calls).toBe(before)
   })
 

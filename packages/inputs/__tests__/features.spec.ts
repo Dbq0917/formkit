@@ -3,6 +3,27 @@ import { createLibraryPlugin } from '../src/index'
 import formatsOptions, { normalizeOptions } from '../src/features/options'
 import { describe, expect, it } from 'vitest'
 
+const optionsLibrary = createLibraryPlugin({
+  foo: {
+    type: 'input',
+    features: [formatsOptions],
+    props: ['options', 'optionsLoader'],
+  },
+})
+
+const createOptionsNode = (options: unknown) =>
+  createNode({
+    plugins: [optionsLibrary],
+    props: {
+      type: 'foo',
+      attrs: {
+        options,
+      },
+    },
+  })
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+
 describe('options', () => {
   it('can convert an array of strings', () => {
     const node = createNode({
@@ -170,5 +191,142 @@ describe('normalizeOptions does not mutate user options (#1550)', () => {
     const [normalized] = normalizeOptions([option]) as any[]
     option.label = 'After'
     expect(normalized.label).toBe('After')
+  })
+})
+
+describe('options loading', () => {
+  it('fills and normalizes options once the loader resolves', async () => {
+    let resolveLoader: (options: unknown) => void = () => {}
+    const loaderPromise = new Promise((resolve) => {
+      resolveLoader = resolve
+    })
+    const node = createOptionsNode(() => loaderPromise)
+    expect(node.props.options).toEqual([])
+    await flush()
+    expect(node.store.optionsLoading?.value).toBe(true)
+    resolveLoader([
+      { label: 'One', value: 1 },
+      { label: 'Two', value: 2 },
+    ])
+    await flush()
+    expect(node.props.options).toEqual([
+      { __original: 1, label: 'One', value: '__mask_1' },
+      { __original: 2, label: 'Two', value: '__mask_2' },
+    ])
+    expect(node.store.optionsLoading).toBeUndefined()
+  })
+
+  it('ignores a late response when a newer loader request supersedes it', async () => {
+    let resolveFirst: (options: unknown) => void = () => {}
+    const firstRequest = new Promise((resolve) => {
+      resolveFirst = resolve
+    })
+    const node = createOptionsNode(() => firstRequest)
+    await flush()
+    const firstToken = node.props._optionsLoadToken
+    // A new loader function is assigned before the first request comes back.
+    const secondLoader = () =>
+      Promise.resolve([{ label: 'Second', value: 'second' }])
+    node.props.options = secondLoader
+    await flush()
+    const secondToken = node.props._optionsLoadToken
+    expect(secondToken).not.toBe(firstToken)
+    expect(node.props.options).toEqual([
+      { label: 'Second', value: 'second' },
+    ])
+    // Now the stale, first request resolves — it must not overwrite anything.
+    resolveFirst([{ label: 'Stale', value: 'stale' }])
+    await flush()
+    expect(node.props.options).toEqual([
+      { label: 'Second', value: 'second' },
+    ])
+  })
+
+  it('pools a shared in-flight loader across nodes and caches its result', async () => {
+    let calls = 0
+    const sharedLoader = () => {
+      calls++
+      return Promise.resolve(['alpha', 'beta'])
+    }
+    const nodeA = createOptionsNode(sharedLoader)
+    const nodeB = createOptionsNode(sharedLoader)
+    await flush()
+    expect(calls).toBe(1)
+    await flush()
+    expect(calls).toBe(1)
+    expect(nodeA.props.options).toEqual([
+      { label: 'alpha', value: 'alpha' },
+      { label: 'beta', value: 'beta' },
+    ])
+    expect(nodeB.props.options).toEqual([
+      { label: 'alpha', value: 'alpha' },
+      { label: 'beta', value: 'beta' },
+    ])
+    // The two nodes keep independent option arrays (no shared state).
+    expect(nodeA.props.options).not.toBe(nodeB.props.options)
+    // A later node binding the same loader reuses the cached result without
+    // issuing another request.
+    const nodeC = createOptionsNode(sharedLoader)
+    await flush()
+    expect(calls).toBe(1)
+    expect(nodeC.props.options).toEqual([
+      { label: 'alpha', value: 'alpha' },
+      { label: 'beta', value: 'beta' },
+    ])
+  })
+
+  it('surfaces a loader failure as an error message and clears it on retry', async () => {
+    let shouldFail = true
+    const node = createOptionsNode(() => {
+      if (shouldFail) return Promise.reject(new Error('boom'))
+      return Promise.resolve(['recovered'])
+    })
+    await flush()
+    expect(node.store.optionsLoading).toBeUndefined()
+    expect(node.store.optionsLoadError).toMatchObject({
+      type: 'error',
+      value: 'boom',
+      visible: true,
+    })
+    shouldFail = false
+    node.props.options = node.props.optionsLoader
+    await flush()
+    expect(node.store.optionsLoadError).toBeUndefined()
+    expect(node.props.options).toEqual([
+      { label: 'recovered', value: 'recovered' },
+    ])
+  })
+
+  it('static options cancel any in-flight request for the node', async () => {
+    let resolveRequest: (options: unknown) => void = () => {}
+    const request = new Promise((resolve) => {
+      resolveRequest = resolve
+    })
+    const node = createOptionsNode(() => request)
+    await flush()
+    const token = node.props._optionsLoadToken
+    node.props.options = ['static']
+    expect(node.props._optionsLoadToken).toBe(-1)
+    resolveRequest([{ label: 'Late', value: 'late' }])
+    await flush()
+    expect(node.props.options).toEqual([
+      { label: 'static', value: 'static' },
+    ])
+    expect(token).toBeGreaterThan(0)
+  })
+
+  it('never applies a response after the node has been destroyed', async () => {
+    let resolveRequest: (options: unknown) => void = () => {}
+    const request = new Promise((resolve) => {
+      resolveRequest = resolve
+    })
+    const node = createOptionsNode(() => request)
+    await flush()
+    expect(node.store.optionsLoading?.value).toBe(true)
+    node.destroy()
+    expect(node.store.optionsLoading).toBeUndefined()
+    resolveRequest([{ label: 'Late', value: 'late' }])
+    await flush()
+    expect(node.props.options).toEqual([])
   })
 })

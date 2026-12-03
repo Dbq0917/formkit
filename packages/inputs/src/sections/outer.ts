@@ -22,6 +22,7 @@ export const outer = createSection('outer', () => ({
     'data-complete': '$state.complete || undefined',
     'data-invalid': '$state.invalid || undefined',
     'data-errors': '$state.errors || undefined',
+    'data-loading': '$state.optionsLoading || undefined',
     'data-submitted': '$state.submitted || undefined',
     'data-prefix-icon': '$_rawPrefixIcon !== undefined || undefined',
     'data-suffix-icon': '$_rawSuffixIcon !== undefined || undefined',
