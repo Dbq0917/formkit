@@ -1,5 +1,10 @@
-import { compile } from '../src/compiler'
-import { describe, expect, it } from 'vitest'
+import {
+  clearExpressionCache,
+  compile,
+  configureExpressionCache,
+  getExpressionCacheStats,
+} from '../src/compiler'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 describe('logic compiler', () => {
   // AND operators only:
@@ -413,5 +418,122 @@ describe('logic compiler', () => {
         return { say: () => say }
       })()
     ).toBe('who are you')
+  })
+})
+
+describe('compiled expression cache', () => {
+  beforeEach(() => {
+    configureExpressionCache({
+      maxEntries: 2000,
+      maxBytes: Infinity,
+    })
+    clearExpressionCache()
+  })
+
+  afterEach(() => {
+    clearExpressionCache()
+    configureExpressionCache({
+      maxEntries: 2000,
+      maxBytes: 4 * 1024 * 1024,
+    })
+  })
+
+  it('reuses the unprovided compiler output for repeated expressions', () => {
+    const first = compile('$a + $b')
+    const second = compile('$a + $b')
+    expect(second).toBe(first)
+    expect(getExpressionCacheStats()).toMatchObject({
+      size: 1,
+      hits: 1,
+      misses: 1,
+    })
+  })
+
+  it('still provides field-specific values from a shared compiled output', () => {
+    const shared = compile('$foo')
+    const a = shared.provide(() => ({ foo: () => 'a' }))
+    const b = compile('$foo').provide(() => ({ foo: () => 'b' }))
+    expect(a()).toBe('a')
+    expect(b()).toBe('b')
+    expect(a()).toBe('a')
+  })
+
+  it('isolates tail-call results between providers', () => {
+    const expression = '$fetch().value'
+    const a = compile(expression).provide(() => ({
+      fetch: () => () => ({ value: 'a' }),
+    }))
+    const b = compile(expression).provide(() => ({
+      fetch: () => () => ({ value: 'b' }),
+    }))
+    expect(a()).toBe('a')
+    expect(b()).toBe('b')
+    expect(a()).toBe('a')
+  })
+
+  it('isolates root tokens used inside tail calls between providers', () => {
+    const expression = '$fetch().from($foo)'
+    const a = compile(expression).provide(() => ({
+      fetch: () => () => ({ from: (value: string) => value }),
+      foo: () => 'a',
+    }))
+    const b = compile(expression).provide(() => ({
+      fetch: () => () => ({ from: (value: string) => value }),
+      foo: () => 'b',
+    }))
+    expect(a()).toBe('a')
+    expect(b()).toBe('b')
+    expect(a()).toBe('a')
+  })
+
+  it('isolates nested tail calls between providers', () => {
+    const expression = '$go().north($sing().oh)'
+    const makeTokens = (value: string) => ({
+      go: () => () => ({ north: (location: string) => location }),
+      sing: () => () => ({ oh: value }),
+    })
+    const a = compile(expression).provide(() => makeTokens('canada'))
+    const b = compile(expression).provide(() => makeTokens('serbia'))
+    expect(a()).toBe('canada')
+    expect(b()).toBe('serbia')
+    expect(a()).toBe('canada')
+  })
+
+  it('caps the number of cached expressions', () => {
+    compile('$hot')
+    compile('$hot')
+    for (let i = 0; i < 2200; i++) {
+      compile(`$unused_${i}`)
+    }
+    const stats = getExpressionCacheStats()
+    expect(stats.size).toBeLessThanOrEqual(2000)
+    expect(stats.evictions).toBeGreaterThan(0)
+
+    const hits = stats.hits
+    compile('$hot')
+    expect(getExpressionCacheStats().hits).toBe(hits + 1)
+  })
+
+  it('stops adding expressions when the byte budget is reached', () => {
+    configureExpressionCache({
+      maxEntries: 2000,
+      maxBytes: 8 * 1024,
+    })
+    for (let i = 0; i < 100; i++) {
+      compile(`$bounded_${i}`)
+    }
+    const stats = getExpressionCacheStats()
+    expect(stats.size).toBeGreaterThan(0)
+    expect(stats.size).toBeLessThan(100)
+    expect(stats.bytes).toBeLessThanOrEqual(8 * 1024)
+  })
+
+  it('does not cache expressions that fail to compile', () => {
+    expect(() => compile('')).toThrow()
+    expect(getExpressionCacheStats()).toMatchObject({
+      size: 0,
+      hits: 0,
+      misses: 1,
+    })
   })
 })

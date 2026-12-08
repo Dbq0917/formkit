@@ -1,7 +1,14 @@
 import { createElement, useState } from 'react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  clearExpressionCache,
+  getExpressionCacheStats,
+  FormKitSchemaNode,
+} from '@formkit/core'
 import { FormKitSchema } from '../src/FormKitSchema'
+import { FormKitProvider } from '../src/FormKitProvider'
+import { defaultConfig } from '../src/defaultConfig'
 
 describe('FormKitSchema (react)', () => {
   it('renders and updates with data changes', () => {
@@ -173,5 +180,71 @@ describe('FormKitSchema (react)', () => {
       )
       expect(q.getByTestId('main').textContent).toBe('from slots')
     })
+  })
+})
+
+describe('compiled expression cache (react)', () => {
+  it('keeps identical expressions isolated between schema instances', () => {
+    clearExpressionCache()
+    const makeSchema = (id: string): FormKitSchemaNode[] => [
+      {
+        $el: 'div',
+        attrs: { 'data-testid': id },
+        if: '$visible',
+        children: '$value',
+      },
+    ]
+    const q = render(
+      createElement(
+        'div',
+        null,
+        createElement(FormKitSchema, {
+          data: { visible: 'yes', value: 'alpha' },
+          memoKey: 'expression-cache-a',
+          schema: makeSchema('first'),
+        }),
+        createElement(FormKitSchema, {
+          data: { visible: 'yes', value: 'beta' },
+          memoKey: 'expression-cache-b',
+          schema: makeSchema('second'),
+        })
+      )
+    )
+
+    expect(q.getByTestId('first').textContent).toBe('alpha')
+    expect(q.getByTestId('second').textContent).toBe('beta')
+    expect(getExpressionCacheStats().hits).toBeGreaterThan(0)
+  })
+
+  it('keeps the same expression bound to each FormKit field value', () => {
+    clearExpressionCache()
+    const q = render(
+      createElement(
+        FormKitProvider,
+        { config: defaultConfig() },
+        createElement(FormKitSchema, {
+          schema: [
+            {
+              $formkit: 'text',
+              name: 'alpha',
+              value: 'alpha',
+              __raw__sectionsSchema: {
+                outer: { if: '$value === "alpha"' },
+              },
+            },
+            {
+              $formkit: 'text',
+              name: 'beta',
+              value: 'beta',
+              __raw__sectionsSchema: {
+                outer: { if: '$value === "alpha"' },
+              },
+            },
+          ],
+        })
+      )
+    )
+    expect(q.container.querySelector('input[name="alpha"]')).toBeTruthy()
+    expect(q.container.querySelector('input[name="beta"]')).toBeNull()
   })
 })

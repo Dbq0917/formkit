@@ -2,7 +2,14 @@ import { reactive, nextTick, defineComponent, markRaw, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { FormKitSchemaNode, FormKitSchemaDOMNode } from '@formkit/core'
 import { FormKitSchema } from '../src/FormKitSchema'
-import { createNode, getNode, resetRegistry, sugar } from '@formkit/core'
+import {
+  clearExpressionCache,
+  createNode,
+  getExpressionCacheStats,
+  getNode,
+  resetRegistry,
+  sugar,
+} from '@formkit/core'
 import corePlugin from '../src/bindings'
 import { plugin } from '../src/plugin'
 import { defaultConfig } from '../src'
@@ -1786,6 +1793,79 @@ describe('schema memoization', () => {
     await wrapper.find('button').trigger('click')
 
     expect(clicked).toBe('2')
+  })
+})
+
+describe('compiled expression cache (vue)', () => {
+  it('keeps identical expressions isolated between schema instances', async () => {
+    clearExpressionCache()
+    const makeSchema = (id: string): FormKitSchemaNode[] => [
+      {
+        $el: 'div',
+        attrs: { 'data-id': id },
+        if: '$visible',
+        children: '$value',
+      },
+    ]
+    const firstData = reactive({ visible: 'yes', value: 'alpha' })
+    const secondData = reactive({ visible: 'yes', value: 'beta' })
+    const first = mount(FormKitSchema, {
+      props: {
+        data: firstData,
+        memoKey: 'expression-cache-a',
+        schema: makeSchema('first'),
+      },
+    })
+    const second = mount(FormKitSchema, {
+      props: {
+        data: secondData,
+        memoKey: 'expression-cache-b',
+        schema: makeSchema('second'),
+      },
+    })
+
+    expect(first.text()).toBe('alpha')
+    expect(second.text()).toBe('beta')
+    expect(getExpressionCacheStats().hits).toBeGreaterThan(0)
+
+    firstData.value = 'gamma'
+    await nextTick()
+    expect(first.text()).toBe('gamma')
+    expect(second.text()).toBe('beta')
+
+    secondData.visible = ''
+    await nextTick()
+    expect(second.text()).toBe('')
+    expect(first.text()).toBe('gamma')
+  })
+
+  it('keeps the same expression bound to each FormKit field value', () => {
+    clearExpressionCache()
+    const wrapper = mount(FormKitSchema, {
+      props: {
+        schema: [
+          {
+            $formkit: 'text',
+            name: 'alpha',
+            value: 'alpha',
+            __raw__sectionsSchema: {
+              outer: { if: '$value === "alpha"' },
+            },
+          },
+          {
+            $formkit: 'text',
+            name: 'beta',
+            value: 'beta',
+            __raw__sectionsSchema: {
+              outer: { if: '$value === "alpha"' },
+            },
+          },
+        ],
+      },
+      global: { plugins: [[plugin, defaultConfig]] },
+    })
+    expect(wrapper.find('input[name="alpha"]').exists()).toBe(true)
+    expect(wrapper.find('input[name="beta"]').exists()).toBe(false)
   })
 })
 

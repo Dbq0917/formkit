@@ -26,6 +26,22 @@ settled and two animation frames have painted.
 | `flat-wrapped` | `flat` with the inputs inside one `<div>` (see #1792: Chromium/WebKit form-association cost) |
 | `react-flat` / `react-validated` / `react-rows` | same shapes with `@formkit/react` |
 
+## Expression cache
+
+The schema compiler retains up to 2,000 compiled expressions and targets an
+estimated 15% heap budget. Re-run the refresh benchmark after changing the
+compiler or schema cache:
+
+```bash
+pnpm bench:expressions
+pnpm bench:expressions 400 100 200
+```
+
+The first two positional arguments are the field and unique-expression counts;
+the third is the number of refreshes. The report includes median/p95 refresh
+time, cache entry count, hit rate, estimated bytes, and heap growth while the
+cache is deliberately filled with cold expressions.
+
 Each result also reports `unmount`: the median time to unmount the app.
 
 Compare against a baseline by running the bench on both branches with the

@@ -92,7 +92,8 @@
     "nuxt-build": "cd packages/nuxt && pnpm build",
     "tailwind-dev": "vite packages/tailwindcss/playground --host",
     "tailwind-css": "npx tailwindcss -c packages/tailwindcss/playground/tailwind.config.cjs -i packages/tailwindcss/playground/src/index.css -o packages/tailwindcss/playground/dist/index.css --watch",
-    "bench": "node bench/run.mjs"
+    "bench": "node bench/run.mjs",
+    "bench:expressions": "node --expose-gc bench/expression-cache.mjs"
   },
   "size-limit": [
     {

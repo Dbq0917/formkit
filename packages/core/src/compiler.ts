@@ -2,6 +2,279 @@ import { isQuotedString, rmEscapes, parseArgs } from '@formkit/utils'
 import { warn, error } from './errors'
 
 /**
+ * The maximum number of compiled expressions retained in memory.
+ *
+ * @internal
+ */
+const EXPRESSION_CACHE_MAX_ENTRIES = 2000
+
+/**
+ * Compiled expressions are allowed to use up to 15% of the runtime heap.
+ * This keeps a hot set of common expressions cached without allowing
+ * dynamically generated expressions to grow memory without bound.
+ *
+ * @internal
+ */
+const EXPRESSION_CACHE_HEAP_FRACTION = 0.15
+
+/**
+ * Used when the runtime does not expose heap usage information.
+ *
+ * @internal
+ */
+const EXPRESSION_CACHE_FALLBACK_BYTES = 4 * 1024 * 1024
+
+/**
+ * Describes the runtime size of the compiler cache.
+ *
+ * @public
+ */
+export interface FormKitExpressionCacheStats {
+  /**
+   * The number of expressions currently cached.
+   */
+  size: number
+  /**
+   * The maximum number of expressions allowed in the cache.
+   */
+  limit: number
+  /**
+   * The estimated number of bytes used by cached expressions.
+   */
+  bytes: number
+  /**
+   * The maximum estimated bytes allowed for cached expressions.
+   */
+  maxBytes: number
+  /**
+   * The number of cache hits.
+   */
+  hits: number
+  /**
+   * The number of cache misses.
+   */
+  misses: number
+  /**
+   * The number of expressions evicted from the cache.
+   */
+  evictions: number
+  /**
+   * The ratio of cache hits to all cache lookups.
+   */
+  hitRate: number
+}
+
+interface ExpressionCacheEntry {
+  output: FormKitCompilerOutput
+  hits: number
+  bytes: number
+}
+
+/**
+ * Returns the current runtime heap size when the environment exposes it.
+ *
+ * @internal
+ */
+function runtimeHeapBytes(): number | undefined {
+  const performance = (
+    globalThis as unknown as {
+      performance?: { memory?: { usedJSHeapSize?: number } }
+    }
+  ).performance
+  if (
+    performance &&
+    performance.memory &&
+    typeof performance.memory.usedJSHeapSize === 'number'
+  ) {
+    return performance.memory.usedJSHeapSize
+  }
+
+  const process = (
+    globalThis as unknown as {
+      process?: { memoryUsage?: () => { heapUsed?: number } }
+    }
+  ).process
+  if (process && typeof process.memoryUsage === 'function') {
+    try {
+      const heapUsed = process.memoryUsage().heapUsed
+      if (typeof heapUsed === 'number') return heapUsed
+    } catch {
+      // Some sandboxed runtimes expose process but disallow memoryUsage.
+    }
+  }
+  return undefined
+}
+
+/**
+ * A conservative estimate of the memory attributable to a compiled
+ * expression. Compiled expressions are closure trees, so source length alone
+ * is not a sufficient proxy for resident memory.
+ *
+ * @internal
+ */
+function estimateExpressionCacheBytes(expression: string): number {
+  return 2048 + expression.length * 160
+}
+
+const runtimeHeap = runtimeHeapBytes()
+const defaultExpressionCacheBytes = runtimeHeap
+  ? Math.floor(runtimeHeap * EXPRESSION_CACHE_HEAP_FRACTION)
+  : EXPRESSION_CACHE_FALLBACK_BYTES
+
+/**
+ * Compiled expression cache. Entries are moved to the end on access so the
+ * oldest entry is evicted first. Entries that have proven to be reusable are
+ * protected from eviction by infrequently used, one-off expressions.
+ *
+ * Only the unprovided compiler output is cached. Token providers are still
+ * created per field instance, which prevents values from leaking between
+ * fields that use the same expression.
+ *
+ * @internal
+ */
+const expressionCache = new Map<string, ExpressionCacheEntry>()
+let expressionCacheLimit = EXPRESSION_CACHE_MAX_ENTRIES
+let expressionCacheMaxBytes = defaultExpressionCacheBytes
+let expressionCacheBytes = 0
+let expressionCacheHits = 0
+let expressionCacheMisses = 0
+let expressionCacheEvictions = 0
+
+/**
+ * Returns a cached compiler output and promotes it to most-recently-used.
+ *
+ * @internal
+ */
+function readExpressionCache(
+  expression: string
+): FormKitCompilerOutput | undefined {
+  const entry = expressionCache.get(expression)
+  if (!entry) return undefined
+  entry.hits++
+  expressionCache.delete(expression)
+  expressionCache.set(expression, entry)
+  expressionCacheHits++
+  return entry.output
+}
+
+/**
+ * Evicts the least-recently-used expression. Expressions that have been
+ * reused are retained ahead of cold entries so common schema expressions are
+ * not repeatedly displaced by dynamically generated one-offs.
+ *
+ * @internal
+ */
+function evictExpressionCache(allowReused = false): boolean {
+  let victim: [string, ExpressionCacheEntry] | undefined
+  let fallback: [string, ExpressionCacheEntry] | undefined
+  for (const item of expressionCache) {
+    fallback ??= item
+    if (item[1].hits < 1) {
+      victim = item
+      break
+    }
+  }
+  victim ??= fallback
+  if (!victim && allowReused) {
+    victim = expressionCache.entries().next().value
+  }
+  if (!victim) return false
+  expressionCache.delete(victim[0])
+  expressionCacheBytes -= victim[1].bytes
+  expressionCacheEvictions++
+  return true
+}
+
+/**
+ * Stores a compiled expression if it fits within both cache limits.
+ *
+ * @internal
+ */
+function writeExpressionCache(
+  expression: string,
+  output: FormKitCompilerOutput
+): void {
+  const bytes = estimateExpressionCacheBytes(expression)
+  if (bytes > expressionCacheMaxBytes) return
+
+  while (
+    expressionCache.size >= expressionCacheLimit ||
+    expressionCacheBytes + bytes > expressionCacheMaxBytes
+  ) {
+    if (!evictExpressionCache()) return
+  }
+
+  expressionCache.set(expression, { output, hits: 0, bytes })
+  expressionCacheBytes += bytes
+}
+
+/**
+ * Trims the cache after its configured limits are lowered.
+ *
+ * @internal
+ */
+function trimExpressionCache(): void {
+  while (
+    expressionCache.size > expressionCacheLimit ||
+    expressionCacheBytes > expressionCacheMaxBytes
+  ) {
+    if (!evictExpressionCache(true)) return
+  }
+}
+
+/**
+ * Returns statistics about the compiled expression cache. Useful for
+ * performance tests and runtime diagnostics.
+ *
+ * @public
+ */
+export function getExpressionCacheStats(): FormKitExpressionCacheStats {
+  const lookups = expressionCacheHits + expressionCacheMisses
+  return {
+    size: expressionCache.size,
+    limit: expressionCacheLimit,
+    bytes: expressionCacheBytes,
+    maxBytes: expressionCacheMaxBytes,
+    hits: expressionCacheHits,
+    misses: expressionCacheMisses,
+    evictions: expressionCacheEvictions,
+    hitRate: lookups ? expressionCacheHits / lookups : 0,
+  }
+}
+
+/**
+ * Clears the compiled expression cache and resets its counters.
+ *
+ * @public
+ */
+export function clearExpressionCache(): void {
+  expressionCache.clear()
+  expressionCacheBytes = 0
+  expressionCacheHits = 0
+  expressionCacheMisses = 0
+  expressionCacheEvictions = 0
+}
+
+/**
+ * Overrides the expression cache limits. A `maxBytes` value of `Infinity`
+ * disables byte-based eviction while retaining the entry-count limit.
+ *
+ * @public
+ */
+export function configureExpressionCache(options: {
+  maxEntries?: number
+  maxBytes?: number
+}): void {
+  if (options.maxEntries !== undefined) {
+    expressionCacheLimit = Math.max(1, Math.floor(options.maxEntries))
+  }
+  if (options.maxBytes !== undefined) {
+    expressionCacheMaxBytes = Math.max(0, options.maxBytes)
+  }
+  trimExpressionCache()
+}
+
+/**
  * Tokens are strings that map to functions.
  *
  * @internal
@@ -116,6 +389,11 @@ type OperatorRegistry = LogicOperators[]
  * @public
  */
 export function compile(expr: string): FormKitCompilerOutput {
+  const cached = readExpressionCache(expr)
+  if (cached) return cached
+
+  expressionCacheMisses++
+
   /**
    * These tokens are replacements used in evaluating a given condition.
    */
@@ -125,6 +403,18 @@ export function compile(expr: string): FormKitCompilerOutput {
    * The value of the provide() callback. Used for late binding.
    */
   let provideTokens: (requirements: string[]) => Record<string, () => any>
+
+  /**
+   * Associates a provided token map with the callback that created it. A
+   * compiled output can be provided many times (and is now shared by the
+   * expression cache), so tail-call evaluation must resolve requirements
+   * against the token map for the current invocation rather than whichever
+   * callback most recently called provide().
+   */
+  const tokenCallbacks = new WeakMap<
+    object,
+    (requirements: string[]) => Record<string, () => any>
+  >()
 
   /**
    * These are token requirements like "$name.value" that are need to fulfill
@@ -493,7 +783,9 @@ export function compile(expr: string): FormKitCompilerOutput {
           )
           if (tailCall) {
             tailCall = tailCall.provide((subTokens) => {
-              const rootTokens = provideTokens(subTokens)
+              const rootTokens = (
+                tokenCallbacks.get(tokens) || provideTokens
+              )(subTokens)
               const t = subTokens.reduce(
                 (tokenSet: Record<string, any>, token: string) => {
                   const isTail = token === tail || tail?.startsWith(`${token}(`)
@@ -565,13 +857,24 @@ export function compile(expr: string): FormKitCompilerOutput {
     callback: (requirements: string[]) => Record<string, () => any>
   ): FormKitCompilerOutput {
     provideTokens = callback
+    let tokens = callback(reqs)
+    if (tokens && typeof tokens === 'object') {
+      if (tokenCallbacks.has(tokens)) {
+        tokens = Array.isArray(tokens)
+          ? Object.assign([], tokens)
+          : Object.assign({}, tokens)
+      }
+      tokenCallbacks.set(tokens, callback)
+    }
     return Object.assign(
       // @ts-ignore - @rollup/plugin-typescript doesn't like this
-      compiled.bind(null, callback(reqs)),
+      compiled.bind(null, tokens),
       { provide }
     )
   }
-  return Object.assign(compiled, {
+  const output = Object.assign(compiled, {
     provide,
   })
+  writeExpressionCache(expr, output)
+  return output
 }

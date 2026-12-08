@@ -111,10 +111,14 @@ export type {
  */
 export {
   compile,
+  configureExpressionCache,
+  clearExpressionCache,
+  getExpressionCacheStats,
 } from './compiler'
 export type {
   FormKitCompilerOutput,
   FormKitCompilerProvider,
+  FormKitExpressionCacheStats,
 } from './compiler'
 
 /**
